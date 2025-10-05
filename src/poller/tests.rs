@@ -43,24 +43,40 @@ impl Notifier for MockSnsClient {
 }
 
 async fn fetch_latest_query_status(pool: &PgPool, uri: &str) -> Result<Option<u16>> {
-    let successes =
-        crate::persistence::fetch_origins_with_most_recent_success_metrics(&pool).await?;
+    let origins = crate::persistence::fetch_origins_with_latest_status(&pool).await?;
 
-    let status = successes
+    let status = origins
         .into_iter()
-        .filter_map(|r| (r.uri == uri).then_some(r.status as u16))
+        .filter_map(|origin| {
+            if origin.uri == uri {
+                match origin.status {
+                    crate::persistence::OriginStatus::Success { status_code, .. } => Some(status_code),
+                    crate::persistence::OriginStatus::Failure { .. } => None,
+                }
+            } else {
+                None
+            }
+        })
         .next();
 
     Ok(status)
 }
 
 async fn fetch_latest_query_failure(pool: &PgPool, uri: &str) -> Result<Option<String>> {
-    let failures =
-        crate::persistence::fetch_origins_with_most_recent_failure_metrics(&pool).await?;
+    let origins = crate::persistence::fetch_origins_with_latest_status(&pool).await?;
 
-    let failure_reason = failures
+    let failure_reason = origins
         .into_iter()
-        .filter_map(|r| (r.uri == uri).then_some(r.failure_reason))
+        .filter_map(|origin| {
+            if origin.uri == uri {
+                match origin.status {
+                    crate::persistence::OriginStatus::Success { .. } => None,
+                    crate::persistence::OriginStatus::Failure { reason } => Some(reason),
+                }
+            } else {
+                None
+            }
+        })
         .next();
 
     Ok(failure_reason)

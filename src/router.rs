@@ -13,6 +13,7 @@ use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 use crate::templates::{RenderedTemplate, TemplateEngine};
+use crate::persistence::OriginStatus;
 
 #[derive(Clone)]
 struct ApplicationState {
@@ -55,6 +56,7 @@ struct OriginFailure {
 struct IndexContext {
     origins: Vec<IndexOrigin>,
     failing_origins: Vec<OriginFailure>,
+    total_origins: usize,
 }
 
 async fn index(
@@ -63,42 +65,43 @@ async fn index(
         template_engine,
     }): State<ApplicationState>,
 ) -> RenderedTemplate {
-    let origins = crate::persistence::fetch_origins_with_most_recent_success_metrics(&pool)
+    let all_origins = crate::persistence::fetch_origins_with_latest_status(&pool)
         .await
-        .expect("failed to fetch origins")
-        .into_iter()
-        .map(|origin| {
-            let delta = (Utc::now() - origin.queried_at).abs();
-            let duration = Duration::from_millis(delta.num_milliseconds() as u64);
+        .expect("failed to fetch origins with latest status");
 
-            IndexOrigin {
-                uri: origin.uri,
-                status: origin.status as u16,
-                latency_millis: origin.latency_millis as u64,
-                queried: format_duration(duration).to_string(),
+    let mut successful_origins = Vec::new();
+    let mut failed_origins = Vec::new();
+
+    for origin_with_status in all_origins {
+        let delta = (Utc::now() - origin_with_status.queried_at).abs();
+        let duration = Duration::from_millis(delta.num_milliseconds() as u64);
+        let queried = format_duration(duration).to_string();
+
+        match origin_with_status.status {
+            OriginStatus::Success { status_code, latency_millis } => {
+                successful_origins.push(IndexOrigin {
+                    uri: origin_with_status.uri,
+                    status: status_code,
+                    latency_millis,
+                    queried,
+                });
             }
-        })
-        .collect();
-
-    let failing_origins = crate::persistence::fetch_origins_with_most_recent_failure_metrics(&pool)
-        .await
-        .expect("failed to fetch failing origins")
-        .into_iter()
-        .map(|origin| {
-            let delta = (Utc::now() - origin.queried_at).abs();
-            let duration = Duration::from_millis(delta.num_milliseconds() as u64);
-
-            OriginFailure {
-                uri: origin.uri,
-                failure_reason: origin.failure_reason,
-                queried: format_duration(duration).to_string(),
+            OriginStatus::Failure { reason } => {
+                failed_origins.push(OriginFailure {
+                    uri: origin_with_status.uri,
+                    failure_reason: reason,
+                    queried,
+                });
             }
-        })
-        .collect();
+        }
+    }
+
+    let total_origins = successful_origins.len() + failed_origins.len();
 
     let context = IndexContext {
-        origins,
-        failing_origins,
+        origins: successful_origins,
+        failing_origins: failed_origins,
+        total_origins,
     };
 
     template_engine

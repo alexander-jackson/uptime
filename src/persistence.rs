@@ -43,6 +43,35 @@ pub struct Origin {
     pub uri: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct OriginWithLatestStatus {
+    pub uri: String,
+    pub queried_at: DateTime<Utc>,
+    pub status: OriginStatus,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum OriginStatus {
+    Success {
+        status_code: u16,
+        latency_millis: u64,
+    },
+    Failure {
+        reason: String,
+    },
+}
+
+#[derive(Debug)]
+struct OriginLatestStatusRow {
+    uri: Option<String>,
+    status_type: Option<String>,
+    status_code: Option<String>,
+    latency_millis: Option<String>,
+    failure_reason: Option<String>,
+    queried_at: Option<DateTime<Utc>>,
+}
+
 pub async fn insert_origin(pool: &PgPool, origin_uid: Uuid, uri: &str) -> Result<()> {
     sqlx::query!(
         r#"
@@ -72,59 +101,90 @@ pub async fn fetch_origins(pool: &PgPool) -> Result<Vec<Origin>> {
     Ok(origins)
 }
 
-pub struct IndexOrigin {
-    pub uri: String,
-    pub status: i16,
-    pub latency_millis: i64,
-    pub queried_at: DateTime<Utc>,
-}
-
-pub async fn fetch_origins_with_most_recent_success_metrics(
+pub async fn fetch_origins_with_latest_status(
     pool: &PgPool,
-) -> Result<Vec<IndexOrigin>> {
-    let origins = sqlx::query_as!(
-        IndexOrigin,
+) -> Result<Vec<OriginWithLatestStatus>> {
+    let rows = sqlx::query_as!(
+        OriginLatestStatusRow,
         r#"
-            SELECT DISTINCT ON (o.uri)
-                o.uri,
-                q.status,
-                q.latency_millis,
-                q.queried_at
-            FROM origin o
-            JOIN query q ON o.id = q.origin_id
-            ORDER BY o.uri, q.queried_at DESC
+            WITH latest_success AS (
+                SELECT DISTINCT ON (o.id)
+                    o.id as origin_id,
+                    o.uri,
+                    'success' as status_type,
+                    q.queried_at,
+                    q.status::text as status_code,
+                    q.latency_millis::text as latency_millis,
+                    NULL as failure_reason
+                FROM origin o
+                JOIN query q ON o.id = q.origin_id
+                ORDER BY o.id, q.queried_at DESC
+            ),
+            latest_failure AS (
+                SELECT DISTINCT ON (o.id)
+                    o.id as origin_id,
+                    o.uri,
+                    'failure' as status_type,
+                    qf.queried_at,
+                    NULL as status_code,
+                    NULL as latency_millis,
+                    qfr.name as failure_reason
+                FROM origin o
+                JOIN query_failure qf ON o.id = qf.origin_id
+                JOIN query_failure_reason qfr ON qfr.id = qf.failure_reason_id
+                ORDER BY o.id, qf.queried_at DESC
+            ),
+            combined AS (
+                SELECT * FROM latest_success
+                UNION ALL
+                SELECT * FROM latest_failure
+            ),
+            final_latest AS (
+                SELECT DISTINCT ON (origin_id)
+                    uri,
+                    status_type,
+                    status_code,
+                    latency_millis,
+                    failure_reason,
+                    queried_at
+                FROM combined
+                ORDER BY origin_id, queried_at DESC
+            )
+            SELECT 
+                uri,
+                status_type,
+                status_code,
+                latency_millis,
+                failure_reason,
+                queried_at
+            FROM final_latest
+            ORDER BY uri
         "#
     )
     .fetch_all(pool)
     .await?;
 
-    Ok(origins)
-}
+    let origins = rows
+        .into_iter()
+        .map(|row| {
+            let status = match row.status_type.as_ref().unwrap().as_str() {
+                "success" => OriginStatus::Success {
+                    status_code: row.status_code.unwrap().parse().unwrap(),
+                    latency_millis: row.latency_millis.unwrap().parse().unwrap(),
+                },
+                "failure" => OriginStatus::Failure {
+                    reason: row.failure_reason.unwrap(),
+                },
+                _ => unreachable!("Invalid status type from database"),
+            };
 
-pub struct OriginFailure {
-    pub uri: String,
-    pub failure_reason: String,
-    pub queried_at: DateTime<Utc>,
-}
-
-pub async fn fetch_origins_with_most_recent_failure_metrics(
-    pool: &PgPool,
-) -> Result<Vec<OriginFailure>> {
-    let origins = sqlx::query_as!(
-        OriginFailure,
-        r#"
-            SELECT DISTINCT ON (o.uri)
-                o.uri,
-                qfr.name AS failure_reason,
-                qf.queried_at
-            FROM origin o
-            JOIN query_failure qf ON o.id = qf.origin_id
-            JOIN query_failure_reason qfr ON qfr.id = qf.failure_reason_id
-            ORDER BY o.uri, qf.queried_at DESC
-        "#
-    )
-    .fetch_all(pool)
-    .await?;
+            OriginWithLatestStatus {
+                uri: row.uri.unwrap(),
+                queried_at: row.queried_at.unwrap(),
+                status,
+            }
+        })
+        .collect();
 
     Ok(origins)
 }
